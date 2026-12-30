@@ -2,7 +2,7 @@
 
 const state = {
   map: null,
-  markers: {},
+  markerLayer: null, // rebuilt per zoom: single spots and clusters
   selected: null,
   conditions: null,
   sim: null,
@@ -192,19 +192,73 @@ function initMap() {
   }).addTo(map);
   state.map = map;
 
-  for (const spot of SURF_SPOTS) {
+  state.markerLayer = L.layerGroup().addTo(map);
+  map.on("zoomend", renderMarkers);
+  renderMarkers();
+}
+
+// Markers closer than this on screen (px) are merged into one numbered
+// cluster. It exceeds the cluster icon's size, so no two icons overlap.
+const CLUSTER_PX = 32;
+const SPOT_ZOOM = 9;           // usual zoom when flying to a spot
+const CLUSTER_MAX_ZOOM = 13;   // every spot stands alone well before this
+
+// Group spots by on-screen distance at `zoom`: keep merging the two closest
+// groups until all centres are at least CLUSTER_PX apart.
+function clusterSpots(zoom) {
+  const groups = SURF_SPOTS.map(s => ({ spots: [s], at: state.map.project([s.lat, s.lon], zoom) }));
+  for (;;) {
+    let best = CLUSTER_PX, pair = null;
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = i + 1; j < groups.length; j++) {
+        const dist = groups[i].at.distanceTo(groups[j].at);
+        if (dist < best) { best = dist; pair = [i, j]; }
+      }
+    }
+    if (!pair) return groups;
+    const a = groups[pair[0]], b = groups.splice(pair[1], 1)[0];
+    const n = a.spots.length, m = b.spots.length;
+    a.at = a.at.multiplyBy(n).add(b.at.multiplyBy(m)).divideBy(n + m);
+    a.spots = a.spots.concat(b.spots);
+  }
+}
+
+function renderMarkers() {
+  const map = state.map, zoom = map.getZoom();
+  state.markerLayer.clearLayers();
+  for (const { spots, at } of clusterSpots(zoom)) {
+    const single = spots.length === 1;
+    const size = single ? 16 : 28;
+    const names = spots.map(s => s.name);
+    const label = single ? names[0] : `${spots.length} spots: ${names.join(", ")}`;
     const icon = L.divIcon({
       className: "spot-marker-wrap",
-      html: `<div class="spot-marker spot-${spot.type}"></div>`,
-      iconSize: [16, 16],
-      iconAnchor: [8, 8],
+      html: single ? `<div class="spot-marker spot-${spots[0].type}"></div>`
+                   : `<div class="spot-cluster">${spots.length}</div>`,
+      iconSize: [size, size],
+      iconAnchor: [size / 2, size / 2],
     });
-    const marker = L.marker([spot.lat, spot.lon], { icon, title: spot.name })
-      .addTo(map)
-      .on("click", () => selectSpot(spot, { pan: false }));
-    marker.bindTooltip(spot.name, { direction: "top", offset: [0, -8] });
-    state.markers[spot.id] = marker;
+    L.marker(single ? [spots[0].lat, spots[0].lon] : map.unproject(at, zoom), { icon, title: label })
+      .on("click", () => (single ? selectSpot(spots[0], { pan: false }) : openCluster(spots)))
+      .bindTooltip(single ? label : names.slice(0, 6).join("<br>") + (names.length > 6 ? `<br>+${names.length - 6} more` : ""),
+                   { direction: "top", offset: [0, -size / 2] })
+      .addTo(state.markerLayer);
   }
+}
+
+// Zoom in until the cluster fills the map, always by at least one level.
+function openCluster(spots) {
+  const map = state.map;
+  const bounds = L.latLngBounds(spots.map(s => [s.lat, s.lon]));
+  const fit = map.getBoundsZoom(bounds, false, L.point(80, 80));
+  map.flyTo(bounds.getCenter(), Math.min(CLUSTER_MAX_ZOOM, Math.max(fit, map.getZoom() + 1)), { duration: 0.8 });
+}
+
+// Closest-in zoom needed for this spot to have its own marker.
+function zoomForSpot(spot) {
+  let z = SPOT_ZOOM;
+  while (z < CLUSTER_MAX_ZOOM && !clusterSpots(z).some(g => g.spots.length === 1 && g.spots[0] === spot)) z++;
+  return z;
 }
 
 function renderSpotList(filter = "") {
@@ -241,7 +295,7 @@ function renderSpotList(filter = "") {
 async function selectSpot(spot, { pan }) {
   state.selected = spot;
   renderSpotList($("#search").value);
-  if (pan) state.map.flyTo([spot.lat, spot.lon], 9, { duration: 1.2 });
+  if (pan) state.map.flyTo([spot.lat, spot.lon], zoomForSpot(spot), { duration: 1.2 });
 
   const panel = $("#conditions");
   panel.classList.remove("hidden");
@@ -328,21 +382,33 @@ function renderConditions(spot, c) {
 async function scanAllSpots() {
   const btn = $("#firing");
   btn.disabled = true;
-  let done = 0;
+  btn.setAttribute("aria-busy", "true");
+  const total = SURF_SPOTS.length;
+  let done = 0, failed = 0;
+  const progress = () => {
+    btn.style.setProperty("--scan", `${(done / total) * 100}%`);
+    btn.textContent = `Checking spots… ${done}/${total}`;
+  };
+  progress();
   const queue = SURF_SPOTS.slice();
   const worker = async () => {
     while (queue.length) {
       const spot = queue.shift();
-      try { await conditionsFor(spot); } catch (e) { console.warn("scan failed", spot.id, e); }
-      btn.textContent = `Checking spots… ${++done}/${SURF_SPOTS.length}`;
+      try { await conditionsFor(spot); } catch (e) { failed++; console.warn("scan failed", spot.id, e); }
+      done++;
+      progress();
       renderSpotList($("#search").value);
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
-  state.ranked = true;
+  state.ranked = failed < total;
   renderSpotList($("#search").value);
   btn.disabled = false;
-  btn.textContent = "🔥 Ranked by conditions — rescan";
+  btn.removeAttribute("aria-busy");
+  btn.style.removeProperty("--scan");
+  btn.textContent = !state.ranked ? "Live data unavailable — try again"
+    : failed ? `🔥 Ranked (${failed} unavailable) — rescan`
+    : "🔥 Ranked by conditions — rescan";
 }
 
 // ------------------------------------------------------------------ simulator
@@ -360,6 +426,7 @@ function simConditions(spot, c, when) {
     swellRelDeg: rel((c.swellFromDeg + 180) % 360), // travel direction
     windRelDeg: rel((c.windFromDeg + 180) % 360),
     windSpeedMs: c.windSpeedKmh / 3.6,
+    windWaveM: c.windWaveM,
     offshore: a.offshore,
     sunElevRad: sun.elev,
     sunAzimRelRad: (rel(azDeg) * Math.PI) / 180,
@@ -372,7 +439,7 @@ function simConditions(spot, c, when) {
 function hudNumbers(c, a) {
   return `
       <span><b>${mToFt(a.hEff).toFixed(1)} ft</b> @ ${Math.round(c.periodS)}s from ${compass(c.swellFromDeg)}${a.exposure < 0.95 ? ` <em>(${mToFt(c.waveHeightM).toFixed(1)} ft offshore, mostly shadowed)</em>` : ""}</span>
-      <span>wind <b>${a.windKts.toFixed(0)} kts</b> ${compass(c.windFromDeg)} (${a.offshore ? "offshore" : "onshore"})</span>
+      <span>wind <b>${a.windKts.toFixed(0)} kts</b> ${compass(c.windFromDeg)} (${a.offshore ? "offshore" : "onshore"})${c.windWaveM >= 0.05 ? ` · <b>${mToFt(c.windWaveM).toFixed(1)} ft</b> wind waves` : ""}</span>
       ${c.waterTempC != null ? `<span>water <b>${c.waterTempC.toFixed(0)}°C</b></span>` : ""}`;
 }
 

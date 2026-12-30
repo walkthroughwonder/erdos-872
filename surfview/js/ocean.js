@@ -45,7 +45,8 @@ uniform float uAmp;       // deep-water swell amplitude (m) — half the height
 uniform float uK;         // primary wavenumber, 2*pi / wavelength
 uniform vec2  uSwellDir;  // unit vector, direction swell TRAVELS (camera frame, +z = out to sea)
 uniform vec2  uWindDir;   // unit vector, direction wind blows toward (camera frame)
-uniform float uChop;      // 0..1 wind-chop energy
+uniform float uChop;      // 0..1 wind-chop energy (local wind: ripples, streaks)
+uniform float uWindSea;   // wind-wave amplitude (m) — half the reported wind-wave height
 uniform float uBreakType; // 0 reef, 1 point, 2 beach, 3 river-mouth, 4 big-wave
 uniform float uShallow;   // shallowest depth over the break (m), scaled to swell
 uniform float uSet;       // global swell gain
@@ -160,11 +161,14 @@ float waveField(vec2 p, float d, bool detail, out float aSw, out float gam) {
   h += dwave(p, rot2(uSwellDir, -0.33), uK * 0.77, uAmp * 0.16 * smoothstep(0.0, 1.2, d), 2.0, 4.1, 0.0);
   // Wind chop also dies at the waterline instead of rippling up the sand.
   float ct = smoothstep(0.0, 0.5, d);
+  // The local wind roughens the surface; the reported wind-wave height adds
+  // real wind sea on top, shared across the same three components.
   float ca = uChop * ct;
-  h += dwave(p, uWindDir,               uK * 4.1,  (uAmp * 0.09 + 0.03) * ca, 1.7, 2.3, 0.0);
-  h += dwave(p, rot2(uWindDir,  0.85),  uK * 7.7,  (uAmp * 0.05 + 0.02) * ca, 1.5, 5.9, 0.0);
+  float ws = uWindSea * ct;
+  h += dwave(p, uWindDir,               uK * 4.1,  (uAmp * 0.09 + 0.03) * ca + 0.55 * ws, 1.7, 2.3, 0.0);
+  h += dwave(p, rot2(uWindDir,  0.85),  uK * 7.7,  (uAmp * 0.05 + 0.02) * ca + 0.30 * ws, 1.5, 5.9, 0.0);
   if (detail) {
-    h += dwave(p, rot2(uWindDir, -1.2), uK * 14.3, (uAmp * 0.025 + 0.012) * ca, 1.3, 3.3, 0.0);
+    h += dwave(p, rot2(uWindDir, -1.2), uK * 14.3, (uAmp * 0.025 + 0.012) * ca + 0.15 * ws, 1.3, 3.3, 0.0);
     h += 0.018 * (0.4 + ca) * ct * vnoise(p * 2.7 + uTime * 0.6);
     h += 0.010 * (0.4 + ca) * ct * vnoise(p * 6.3 - uTime * 0.9);
   }
@@ -439,7 +443,8 @@ vec3 waterColor(vec3 p, vec3 n, vec3 rd, float dist) {
   vec3 deep = vec3(0.015, 0.075, 0.11) * light;
   vec3 sub  = vec3(0.06, 0.32, 0.30) * light;
   float dif = max(dot(n, uSunDir), 0.0);
-  float hFac = clamp((p.y + uAmp) / max(2.0 * uAmp, 0.4), 0.0, 1.0);
+  float seaAmp = uAmp + uWindSea;
+  float hFac = clamp((p.y + seaAmp) / max(2.0 * seaAmp, 0.4), 0.0, 1.0);
   vec3 body = mix(deep, sub, hFac * (0.35 + 0.65 * dif));
   vec3 flats = vec3(0.05, 0.38, 0.38) * light;
   body = mix(body, flats, smoothstep(9.0, 2.0, d) * 0.75);
@@ -463,7 +468,7 @@ vec3 waterColor(vec3 p, vec3 n, vec3 rd, float dist) {
   float lace = smoothstep(0.15, 0.85, 0.5 + 0.5 * vnoise(fc * 1.8 + uTime * 0.05));
   float fil = 0.5 + 0.5 * vnoise(fc * vec2(0.9, 4.5) + 3.0);   // filaments along the flow
   float trail = clamp(mem.r * 0.75 * (0.55 + 0.45 * lace) + mem.g * 0.5 * (0.2 + 0.8 * lace * fil), 0.0, 1.0);
-  float crest = smoothstep(uAmp * 0.45, uAmp * 1.05, p.y) * smoothstep(0.88, 0.55, n.y);
+  float crest = smoothstep(seaAmp * 0.45, seaAmp * 1.05, p.y) * smoothstep(0.88, 0.55, n.y);
   // Forward face: n.xz = -grad(h), which points ALONG travel on the shoreward face.
   float front = clamp(dot(vec2(n.x, n.z), uSwellDir) * 3.0 + 0.4, 0.0, 1.0);
   float lipF = smoothstep(0.68, 0.98, gam) * smoothstep(aSw * 0.2, aSw * 0.75, p.y) * front;
@@ -755,7 +760,7 @@ class OceanSim {
 
   _build() {
     const gl = this.gl;
-    const common = ["uTime", "uAmp", "uK", "uSwellDir", "uWindDir", "uChop",
+    const common = ["uTime", "uAmp", "uK", "uSwellDir", "uWindDir", "uChop", "uWindSea",
                     "uBreakType", "uShallow", "uSet", "uHand", "uFoamOrigin", "uFoamSize"];
     this.main = this._program(OCEAN_FS,
       common.concat(["uRes", "uLook", "uCamPos", "uSunDir", "uCloud", "uFoamTex", "uFlowTex"]));
@@ -867,13 +872,14 @@ class OceanSim {
   setMove(name, on) { this.mv[name] = on; }
 
   // cond: { waveHeightM, wavePeriodS, swellRelDeg (travel dir rel. to camera
-  // forward), windRelDeg (blowing-toward, rel.), windSpeedMs, offshore,
+  // forward), windRelDeg (blowing-toward, rel.), windSpeedMs, windWaveM, offshore,
   // sunElevRad, sunAzimRelRad, cloudCover (0..1), breakType (spot type) }
   setConditions(cond) {
     this.updateConditions(cond);
     const amp = Math.max(0.15, cond.waveHeightM / 2);
     // Surfer's-eye default vantage; fly with Q/E for the drone view.
-    this.pos = [0, Math.max(1.5, amp * 1.1 + 0.7), 0];
+    const { windSea } = this._params(0);
+    this.pos = [0, Math.max(1.5, amp * 1.1 + 0.7) + windSea, 0];
     this.keys = {};
     this.mv = {};
     this._clearFoam();
@@ -956,9 +962,13 @@ class OceanSim {
     const k = (2 * Math.PI) / L;
     const swellRad = (c.swellRelDeg * Math.PI) / 180;
     const windRad = (c.windRelDeg * Math.PI) / 180;
-    let chop = Math.min(1, (c.windSpeedMs || 0) / 13);
-    if (c.offshore) chop *= 0.35; // offshore wind grooms the face
-    return { amp, k, swellRad, windRad, chop, now, sx: Math.sin(swellRad), sz: Math.cos(swellRad) };
+    const groom = c.offshore ? 0.35 : 1; // offshore wind grooms the face
+    const chop = Math.min(1, (c.windSpeedMs || 0) / 13) * groom;
+    // Wind sea from the reported wind-wave height. The cap keeps the longest
+    // chop component (4.1 k) below breaking steepness when short-period swell
+    // makes it very short.
+    const windSea = Math.min(Math.max(0, c.windWaveM || 0) / 2 * groom, 0.35 / (4.1 * k));
+    return { amp, k, swellRad, windRad, chop, windSea, now, sx: Math.sin(swellRad), sz: Math.cos(swellRad) };
   }
 
   _setCommon(u, p) {
@@ -969,6 +979,7 @@ class OceanSim {
     gl.uniform2f(u.uSwellDir, Math.sin(p.swellRad), Math.cos(p.swellRad));
     gl.uniform2f(u.uWindDir, Math.sin(p.windRad), Math.cos(p.windRad));
     gl.uniform1f(u.uChop, p.chop);
+    gl.uniform1f(u.uWindSea, p.windSea);
     gl.uniform1f(u.uBreakType, this.breakId);
     gl.uniform1f(u.uShallow, this.shallow);
     gl.uniform1f(u.uSet, 1.0);

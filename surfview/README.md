@@ -9,21 +9,23 @@ spot right now**.
 1. **Spot map** — an interactive world map (Leaflet + OpenStreetMap) seeded
    with 38 world-class surf spots (Pipeline, Teahupo'o, J-Bay, Nazaré, …),
    plus a searchable sidebar. Marker colours encode the break type
-   (reef / point / beach / big-wave / river-mouth).
+   (reef / point / beach / big-wave / river-mouth). Spots that would overlap
+   on screen merge into a numbered cluster; click it to zoom in and split it.
 2. **Live conditions** — clicking a spot fetches the current sea state from
    the free [Open-Meteo](https://open-meteo.com/) Marine + Weather APIs
    (no API key): wave height, swell height/period/direction, wind, water
    and air temperature, cloud cover, and a 72-hour wave-height sparkline.
    A simple heuristic calls the session ("Firing", "Clean", "Blown out", …)
    based on swell period, size and whether the wind is offshore for that
-   beach's orientation.
+   beach's orientation. "Where's it firing" checks every spot, with the
+   button filling as a progress bar, and ranks the list by that call.
 3. **Drop in** — a full-screen, first-person WebGL ocean you can drag to
    look around, driven entirely by the live data:
    - swell **amplitude** from the reported height, **wavelength** from the
      period (deep-water dispersion, `L = gT²/2π`, shoaled for realism),
    - swell **direction** relative to the beach's real orientation,
-   - **wind chop** scaled by wind speed — and groomed when the wind is
-     offshore,
+   - **wind chop** from the wind speed (surface texture) plus the reported
+     wind-wave height (its size) — and groomed when the wind is offshore,
    - **sun position** computed from the spot's latitude/longitude and the
      current UTC time (dawn patrol looks like dawn; a midnight check of
      Uluwatu is dark with stars),
